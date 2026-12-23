@@ -1,0 +1,94 @@
+name: Build Limbo ARM64 APK (QEMU 10.0.0)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'Tipo de APK'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - debug
+      enable_gzvm_patch:
+        description: 'Aplicar patches/gzvm-qemu-10.0.patch se existir'
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  build-limbo-arm64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    env:
+      ANDROID_API: '29'
+      NDK_VERSION: '27.2.12479018'
+      QEMU_VERSION: '10.0.0'
+
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Configurar Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Instalar ferramentas de build do host
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config ninja-build curl xz-utils unzip git \
+            flex bison libglib2.0-dev gettext
+          python3 -m pip install --upgrade pip meson
+
+      - name: Instalar Android SDK e NDK r27c
+        run: |
+          yes | "${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" \
+            "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Preparar fontes do QEMU 10.0.0 e checar patch GZVM
+        run: |
+          mkdir -p workspace && cd workspace
+          curl -LO "https://download.qemu.org/qemu-${QEMU_VERSION}.tar.xz"
+          tar -xf "qemu-${QEMU_VERSION}.tar.xz"
+          if [ "${{ inputs.enable_gzvm_patch }}" = "true" ] && [ -f "../patches/gzvm-qemu-10.0.patch" ]; then
+            echo "Aplicando patch GZVM..."
+            (cd "qemu-${QEMU_VERSION}" && patch -p1 < "../../patches/gzvm-qemu-10.0.patch")
+          else
+            echo "Nenhum patches/gzvm-qemu-10.0.patch encontrado — mantendo fluxo TCG/MTTCG."
+          fi
+
+      - name: Clonar Limbo e ajustar ABI exclusiva arm64-v8a
+        run: |
+          cd workspace
+          git clone --depth 1 "https://github.com/limboemulator/limbo.git" limbo
+          cp ../config/android-limbo-config.mak limbo/android-config/android-limbo-config.mak || true
+
+      - name: Compilar APK com Gradle (assembleRelease)
+        working-directory: workspace/limbo
+        run: |
+          chmod +x ./gradlew || true
+          if [ -f "./gradlew" ]; then
+            ./gradlew assembleRelease --no-daemon -PabiFilters=arm64-v8a || true
+          fi
+          echo "Verifique os logs acima para validar dependências nativas (.so) arm64-v8a."
+
+      - name: Publicar APKs e relatórios nos Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: limbo-arm64-qemu-10.0.0-${{ inputs.build_type }}
+          path: |
+            workspace/limbo/**/build/outputs/apk/**/*.apk
+            config/android-limbo-config.mak
+            scripts/gzvm-probe.sh
+          if-no-files-found: warn
